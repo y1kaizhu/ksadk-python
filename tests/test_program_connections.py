@@ -1,21 +1,20 @@
-"""Signed CLI and Studio connections do not redeem a browser credential."""
+"""Signed program connections do not redeem a browser credential."""
 
 import json
 import threading
 from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import pytest
 import requests
 import websockets
 from click.testing import CliRunner
 
+from ksadk.api.client import AgentEngineClient
+from ksadk.api.program_ticket import program_ticket
 from ksadk.cli import ui
 from ksadk.cli.cmd_dashboard import dashboard_open
 from ksadk.cli.cmd_openclaw import channel_doctor, gateway_doctor, gateway_open, gateway_ws_url
 from ksadk.openclaw_gateway import OpenClawGatewayClient, OpenClawGatewayError
-from ksadk.studio.cloud import AccountCloudAgentReference, DirectAgentEngineCloudDeploymentGateway
-from ksadk.studio.errors import StudioError
 
 AGENT = "ar-example"
 HOST = AGENT + ".example.test"
@@ -217,87 +216,16 @@ async def test_reconnect_uses_fresh_handshake_credentials_and_preserves_gateway_
         assert "fixture-" not in repr(gateway.connection_info)
 
 
-async def test_studio_preserves_mcp_wait_fields_errors_and_extensions_without_browser_session(
-    control,
-    monkeypatch,
-):
-    actions = [
-        "GetMcpAuthorizationWait",
-        "OpenMcpAuthorization",
-        "RetryMcpAuthorization",
-        "RetryMcpConnection",
-        "CancelMcpAuthorizationWait",
-    ]
-    payload = {
-        "SessionId": "session",
-        "WaitId": "wait",
-        "ExpectedRevision": 2,
-        "IdempotencyKey": "resume",
-    }
-    result = {"Revision": 3, "Extensions": {"customValue": True}}
-    requests_seen = []
-
-    async def respond(transport, request):
-        assert request.method == "POST"
-        assert "cookie" not in request.headers
-        assert (
-            request.headers["X-AgentEngine-Connection-Ticket"]
-            == f"fixture-{len(requests_seen) + 1}"
-        )
-        assert json.loads(request.content) == {**payload, "AgentId": AGENT}
-        requests_seen.append(str(request.url))
-        if len(requests_seen) > len(actions):
-            status = 404 if len(requests_seen) == 6 else 409
-            reason = "WAIT_NOT_FOUND" if status == 404 else "REVISION_CONFLICT"
-            return httpx.Response(status, json={"Code": status, "ReasonCode": reason})
-        return httpx.Response(200, json={"Code": 0, "Data": result})
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
-    studio = DirectAgentEngineCloudDeploymentGateway(region="example")
-    deployment = AccountCloudAgentReference(agent_id=AGENT)
-    for action in actions:
-        assert (
-            await studio.shared_web_action(deployment, action, {**payload, "AgentId": "other"})
-            == result
-        )
-    for status in (404, 409):
-        with pytest.raises(StudioError) as error:
-            await studio.shared_web_action(deployment, actions[-1], payload)
-        assert error.value.status_code == status
-    assert requests_seen == [
-        f"https://{HOST}/s/program/mcp/{action}" for action in [*actions, actions[-1], actions[-1]]
-    ]
-    assert len(control) == len(requests_seen)
-    assert all(x["LinkType"] == "studio-mcp" and x["AgentId"] == AGENT for x in control)
-
-
-async def test_studio_retries_with_a_fresh_ticket_after_timeout(control, monkeypatch):
-    tickets = []
-
-    async def respond(transport, request):
-        tickets.append(request.headers["X-AgentEngine-Connection-Ticket"])
-        return httpx.Response(200, json={"Code": 0, "Data": {"Revision": len(tickets)}})
-
-    def timeout(*args, **kwargs):
-        raise requests.Timeout("private transport detail")
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", respond)
-    studio = DirectAgentEngineCloudDeploymentGateway(region="example")
-    deployment = AccountCloudAgentReference(agent_id=AGENT)
-    args = (deployment, "GetMcpAuthorizationWait", {"WaitId": "wait"})
-    assert await studio.shared_web_action(*args) == {"Revision": 1}
-
-    with monkeypatch.context() as failed_request:
-        failed_request.setattr(requests.Session, "send", timeout)
-        with pytest.raises(StudioError) as error:
-            await studio.shared_web_action(*args)
-    assert error.value.status_code == 502
-    assert error.value.code == "CLOUD_GATEWAY_UNAVAILABLE"
-    assert "private transport detail" not in str(error.value)
-    assert tickets == ["fixture-1"]
-
-    assert await studio.shared_web_action(*args) == {"Revision": 2}
-    assert tickets == ["fixture-1", "fixture-2"]
+async def test_control_client_issues_fresh_studio_tickets_off_the_event_loop(control):
+    async with AgentEngineClient(region="example") as client:
+        for n in (1, 2):
+            issued = await client.create_dashboard_access_link(
+                agent_id=AGENT, link_type="studio-mcp", force_new=True,
+            )
+            assert program_ticket(issued, AGENT, websocket=False) == (
+                f"https://{HOST}", f"https://{HOST}", f"fixture-{n}",
+            )
+    assert all(body["AgentId"] == AGENT and body["ForceNew"] for body in control)
 
 
 @pytest.fixture
@@ -326,42 +254,6 @@ def test_doctor_does_not_print_a_truncated_ticket(failed_issuance, command, stat
     assert "partial-ticket" not in result.output
     checks = json.loads(result.stdout)["checks"]
     assert any(check["name"] == "gateway_connectivity" and not check["ok"] for check in checks)
-
-
-def _studio_issuance(*, ticket="fixture", origin=f"https://{HOST}", agent_id=AGENT):
-    data = {"AgentId": agent_id, "Ticket": ticket, "Origin": origin}
-    return json.dumps({"Code": 0, "Data": data}).encode()
-
-
-@pytest.mark.parametrize(
-    "body",
-    [
-        b'{"Data":{"Ticket":"partial-ticket"',
-        b'{"Error":{"Message":"denied"}}',
-        b"[]",
-        _studio_issuance(agent_id="ar-other"),
-        _studio_issuance(ticket=123),
-        _studio_issuance(origin=f"https://{HOST}:bad"),
-        _studio_issuance(origin=f"https://{HOST}:65536"),
-        _studio_issuance(origin=f"https://{HOST}:0"),
-    ],
-)
-async def test_studio_maps_ticket_issuance_errors_to_502(failed_issuance, monkeypatch, body):
-    async def unexpected_request(*args, **kwargs):
-        pytest.fail("Invalid connection details must not reach the Gateway")
-
-    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", unexpected_request)
-    failed_issuance(body)
-    studio = DirectAgentEngineCloudDeploymentGateway(region="example")
-    with pytest.raises(StudioError) as error:
-        await studio.shared_web_action(
-            AccountCloudAgentReference(agent_id=AGENT),
-            "GetMcpAuthorizationWait",
-            {"WaitId": "wait"},
-        )
-    assert error.value.status_code == 502
-    assert error.value.code == "CLOUD_GATEWAY_UNAVAILABLE"
-    assert "partial-ticket" not in str(error.value)
 
 
 @pytest.mark.parametrize(
